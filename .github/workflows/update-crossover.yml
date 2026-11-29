@@ -44,19 +44,15 @@ jobs:
             return 1
           }
 
-          nix develop --command just pin crossover-source "$VERSION"
-          retry nix develop --command just update-source crossover-source
+          nix develop --command python3 scripts/pin-source.py crossover-source "$VERSION"
+          retry nix develop --command nvfetcher -c nvfetcher.toml --filter '^crossover-source$'
 
           src=$(retry nix build --no-link --print-out-paths .#source-crossover)
           mono=$(sed -n 's/^#define MONO_VERSION "\(.*\)"$/\1/p' "$src/dlls/appwiz.cpl/addons.c")
           [ -n "$mono" ] || { echo "No MONO_VERSION in CrossOver $VERSION"; exit 1; }
           echo "MONO_VERSION=$mono" >> "$GITHUB_ENV"
-          nix develop --command just pin wine-mono-crossover "$mono"
-          retry nix develop --command just update-source wine-mono-crossover
-
-      # Keep `nix develop` from installing pre-commit hooks that would run on the bot's commit
-      - name: Disable Git Hooks
-        run: git config core.hooksPath /dev/null
+          nix develop --command python3 scripts/pin-source.py wine-mono-crossover "$mono"
+          retry nix develop --command nvfetcher -c nvfetcher.toml --filter '^wine-mono-crossover$'
 
       - uses: peter-evans/create-pull-request@v8
         with:

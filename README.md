@@ -46,50 +46,34 @@ Two source forks are available:
 
 ## Quick start
 
-You need [Nix](https://nixos.org/download/) with flakes enabled on an Apple Silicon Mac. The build runs natively on aarch64 and cross-compiles x86_64 Wine with Clang.
+You need [Nix](https://nixos.org/download/) with flakes enabled on an Apple Silicon Mac running macOS 15 or later. Clang runs natively and targets x86_64. Wine and its generated build tools use Rosetta 2.
 
 ```bash
-git clone https://github.com/fractuscontext/nix-wine-macos.git
-cd nix-wine-macos
-nix develop
-just clone latest   # or: just clone crossover
-just all
+nix run .#wine -- winecfg
+nix run .#wine-crossover -- winecfg
 ```
 
-Wine binary ends up in `output/wow64`. Run it with `./output/wow64/usr/local/bin/wine winecfg`.
+## Build and package
 
-## Manual Build
-
-`just all` runs the steps below in order. Each one is also a recipe of its own, which helps when one step fails and you want to rerun only that step.
+Nix fetches and patches the sources, builds Wine, and bundles its runtime libraries, DXMT, and Wine Mono in the store. The package includes `bin/wine`, `bin/wineserver`, and the other Wine entry points.
 
 ```bash
-nix develop         # install deps & stuff
-just clone latest   # copies source tree out of the Nix store into `sources/wine`
-
-# Alternatively, use your own source:
-# git clone --depth 1 --branch wine-11.20 https://gitlab.winehq.org/wine/wine.git sources/wine
-
-just configure      # configures, please see ./justfile for flag list
-just make           # calls make
-just install        # calls make install, installs into `output/wow64/usr/local`.
-just install-dxmt   # replaces with DXMT
-just install-mono   # ships the Wine Mono matching the source in share/wine/mono
-just bundle         # Copies dylib to make `output/wow64` is self-contained and portable.
+nix build .#wine -L
+./result/bin/wine winecfg
+nix build .#wine-archive -o wine.zip
 ```
 
-```bash
-./output/wow64/usr/local/bin/wine winecfg
-```
+Use `.#wine-crossover` or `.#wine-crossover-archive` for CrossOver. The ZIP retains the release layout `<tag>/usr/local/bin/wine` and runs on macOS without Nix.
 
-Other commands:
+## Development and source maintenance
 
 | Command | What it does |
 | --- | --- |
-| `just shell` | Opens a shell with the exact build environment, for running compile commands by hand |
-| `just pin <pin> <version>` | Sets a hand-pinned version (`crossover-source`, `wine-mono-crossover`) in `nvfetcher.toml`; follow with `just update-source <pin>` |
-| `just update-source [pin]` | Updates the source pins with nvfetcher, either all of them or one (`wine-latest`, `crossover-source`, `wine-mono-latest`, `wine-mono-crossover`) |
-| `just winetest32 [args]` / `just winetest64 [args]` | Downloads today's 32-/64-bit [WineTest](https://gitlab.winehq.org/wine/wine/-/wikis/Conformance-Tests) and runs it against the build, passing your arguments through |
-| `just src=../wine out=/tmp/wow64 all` | Builds a different source tree into a different output directory |
+| `nix develop .#wine` | Opens a shell with Wine's build inputs and flags |
+| `nix build .#wine.configure --no-link -L` | Runs Wine's configure phase in a derivation |
+| `nix develop .#lint` | Loads the linters and installs the pre-commit hooks |
+| `nix develop --command nvfetcher -c nvfetcher.toml` | Refreshes source pins. Add `--filter '^wine-latest$'` to refresh one pin |
+| `nix develop --command python3 scripts/pin-source.py crossover-source 26.3.0` | Sets a manual CrossOver pin in `nvfetcher.toml`. Use `wine-mono-crossover` to set the matching Mono pin, then refresh the pins |
 
 Releases are tagged with the Wine version alone, e.g. `wine-11.22` or `cx-26.3.0`. Rebuilding the same version (say, after a patch change) replaces that release.
 
@@ -97,7 +81,7 @@ Releases are tagged with the Wine version alone, e.g. `wine-11.22` or `cx-26.3.0
 
 | Workflow | When | What it does |
 | --- | --- | --- |
-| CI | every push and PR | Configures. On `main`, a moved source pin or a change under `patches/wine-latest/` (or to the DXMT binary patch) does a full build and release of that fork |
+| CI | every push and PR | Configures. Build input changes on `main` build and release the affected flavors |
 | Update Wine (latest tag) | daily | Bumps `wine-latest` with its matching `wine-mono-latest`. Opens a PR |
 | Update CrossOver | manual, takes a version | Pins CrossOver, reads its `MONO_VERSION` and pins `wine-mono-crossover` to match. Opens a PR |
 | Manual Build | manual | Full build of one fork, optionally released |
@@ -107,7 +91,7 @@ Every full build ends with a WineTest smoke run (`version mscoree`, 32- and 64-b
 
 ## Patches
 
-The `latest` fork applies everything in [`patches/wine-latest/`](patches/wine-latest/) when the source is pinned (`nix/sources.nix`), so `just clone latest` always gives a patched tree:
+The `latest` fork applies everything in [`patches/wine-latest/`](patches/wine-latest/) to its pinned source. Use `nix build .#source-latest` to inspect the patched tree.
 
 | Patch | What it does |
 | --- | --- |
@@ -122,12 +106,13 @@ The `crossover` fork (Wine 11.0) doesn't have the remote-layer code these patche
 
 ## Conformance tests
 
-The daily [WineTest](https://gitlab.winehq.org/wine/wine/-/wikis/Conformance-Tests) executables are not pinned: WineHQ's CI artifacts expire within minutes of the next build, so each run downloads the current one into `.winetest/`. Arguments go straight to `winetest.exe` / `winetest64.exe`:
+Each run downloads the current daily [WineTest](https://gitlab.winehq.org/wine/wine/-/wikis/Conformance-Tests) executable into a temporary directory because WineHQ's CI artifacts expire when the next build publishes. Pass the Wine binary, the test architecture, and any WineTest arguments.
 
 ```bash
-just winetest64 -h                                  # list WineTest's options
-just winetest64 -c -o out64.report d3d11 dxgi       # selected tests, report kept locally
-just winetest32 -c -m you@example.com -o out32.report   # full run needs -m
+nix build .#wine
+nix develop --command python3 scripts/ci.py winetest ./result/bin/wine 64 -h
+nix develop --command python3 scripts/ci.py winetest ./result/bin/wine 64 -c -o out64.report d3d11 dxgi
+nix develop --command python3 scripts/ci.py winetest ./result/bin/wine 32 -c -m you@example.com -o out32.report
 ```
 
 Use `-o` to keep the report local: DXMT replaces Wine's d3d DLLs, so this counts as a patched build and test.winehq.org won't accept its results. Set `WINEPREFIX` to keep test runs out of your normal prefix.
@@ -135,15 +120,15 @@ Use `-o` to keep the report local: DXMT replaces Wine's d3d DLLs, so this counts
 ## Debugging
 
 > [!TIP]
-> Run compile commands by hand only inside `just shell`. Outside it, the host's `clang`/`ld` gets picked up and the errors mislead you (e.g. `no such file or directory: 'libgcc.a'` or `invalid linker name '-fuse-ld=lld'`).
+> Run compile commands by hand inside `nix develop .#wine` to use the pinned Clang, linker, and SDK.
 
 <details>
 <summary><b><code>winegcc</code> / <code>winebuild</code> errors</b></summary>
 
 ```bash
-nix develop --command just shell
+nix develop .#wine
 
-# Inside the build shell:
+# From the configured source directory:
 tools/winegcc/winegcc -o dlls/atmlib/x86_64-windows/atmlib.dll \
   --wine-objdir . -b x86_64-w64-mingw32 -Wl,--wine-builtin -shared \
   dlls/atmlib/atmlib.spec -Wb,--prefer-native dlls/atmlib/x86_64-windows/main.o \
@@ -157,7 +142,7 @@ tools/winegcc/winegcc -o dlls/atmlib/x86_64-windows/atmlib.dll \
 <summary><b>Validating msync</b></summary>
 
 ```bash
-WINEMSYNC=1 WINEDEBUG="+msync" ./output/wow64/usr/local/bin/wine winecfg
+WINEMSYNC=1 WINEDEBUG="+msync" ./result/bin/wine winecfg
 # Expected output: msync: up and running.
 ```
 
@@ -174,7 +159,7 @@ To check whether GStreamer is breaking prefix initialisation:
 
 ```bash
 rm -rf ~/.wine                                                       # remove the broken prefix
-WINEDLLOVERRIDES="winegstreamer=d" ./output/wow64/usr/local/bin/wine clock   # boot without GStreamer
+WINEDLLOVERRIDES="winegstreamer=d" ./result/bin/wine clock   # boot without GStreamer
 ```
 
 If clock opens now, GStreamer's dependencies are either missing from the bundle or deadlocking against host libraries. See [WineHQ #51086](https://bugs.winehq.org/show_bug.cgi?id=51086).
@@ -187,7 +172,7 @@ If clock opens now, GStreamer's dependencies are either missing from the bundle 
 Find where `dlopen` fails:
 
 ```bash
-WINEDEBUG=+module ./output/wow64/usr/local/bin/wine iexplore.exe "https://google.com" 2>&1 | grep -E "(dlopen|gnutls)"
+WINEDEBUG=+module ./result/bin/wine iexplore.exe "https://google.com" 2>&1 | grep -E "(dlopen|gnutls)"
 ```
 
 The failure looks like this:
@@ -199,7 +184,7 @@ The failure looks like this:
 Check the libraries are in the bundle and linked to Wine's crypto modules:
 
 ```bash
-cd ./output/wow64/usr/local/lib/wine/x86_64-unix
+cd ./result/lib/wine/x86_64-unix
 ls -l | grep gnutls                 # what's actually bundled
 otool -L bcrypt.so | grep gnutls    # crypto modules (not avicap32.so, that's webcams)
 otool -L crypt32.so | grep gnutls
@@ -245,7 +230,7 @@ Expected output:
 Grab the [DxCapsViewer](https://github.com/microsoft/DxCapsViewer) release `.exe` for testing.
 
 ```bash
-WINE="./output/wow64/usr/local/bin/wine"
+WINE="./result/bin/wine"
 export WINEPREFIX="$HOME/.wine"
 export WINEDLLOVERRIDES="dxgi,d3d11,d3d10core=b"
 export WINEDEBUG=+loaddll
@@ -266,7 +251,7 @@ Download the **Sample Application** (`cefclient`) for Windows 64-bit from the [C
 Run it in a throwaway prefix:
 
 ```bash
-WINEPREFIX=/tmp/cefprefix ./output/wow64/usr/local/bin/wine \
+WINEPREFIX=/tmp/cefprefix ./result/bin/wine \
   /tmp/cef/Release/cefclient.exe --url=chrome://gpu --enable-logging=stderr 2> /tmp/cef.log
 ```
 
@@ -275,7 +260,7 @@ Working: the page draws, `chrome://gpu` lists hardware acceleration, and resizin
 ```bash
 grep -c 'cross-process swapchain not supported' /tmp/cef.log   # DXMT refusal: the dxmt-cross-process.py patch is missing
 grep -ci 'gpu process.*exit\|crash' /tmp/cef.log                # GPU process crash-looping
-WINEDEBUG=+macdrv ./output/wow64/usr/local/bin/wine /tmp/cef/Release/cefclient.exe 2>&1 | grep 'Cross-process child'
+WINEDEBUG=+macdrv ./result/bin/wine /tmp/cef/Release/cefclient.exe 2>&1 | grep 'Cross-process child'
                                                                 # winemac 0002 patch missing (stock winemac)
 ```
 

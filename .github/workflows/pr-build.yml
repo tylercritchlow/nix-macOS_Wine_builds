@@ -58,11 +58,11 @@ jobs:
         with:
           trusted: "false"
 
-      - name: just ci
+      - name: Build with Nix
         env:
           CI_EVENT: issue_comment
           CI_BASE: ${{ steps.pr.outputs.base }}
-        run: nix develop --command just ci
+        run: nix develop --command python3 scripts/ci.py
 
       - name: Upload Build
         id: upload

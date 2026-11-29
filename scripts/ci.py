@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Decide what CI does for this commit, then do it.
+"""Choose the Wine Nix targets to build and smoke-test in CI.
 
 | Event                         | Flavours             | Does      | Releases   |
 |-------------------------------|----------------------|-----------|------------|
@@ -12,8 +12,8 @@
 | /build comment on a PR        | changed, else latest | full build| no         |
 | manual dispatch               | CI_FLAVOUR           | full build| CI_RELEASE |
 
-A flavour counts as changed when its source pin moved, or when a file that only
-changes its build (patches/, the DXMT binary patch) differs from CI_BASE.
+A flavour counts as changed when its Wine or Mono pin or another build input
+differs from CI_BASE.
 
 Every full build ends with a WineTest smoke run (CI_WINETESTS, both arches). A
 test failing inside it is expected and only logged; Wine not producing a report
@@ -36,26 +36,25 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 PINS = Path("_sources/generated.json")
-SOURCE = Path("sources/wine")
 OUT = Path("output")
 MAIN = "refs/heads/main"
 
-# nvfetcher pin name -> `just clone` flavour
-FLAVOURS = {"crossover-source": "crossover", "wine-latest": "latest"}
-DEFAULT_FLAVOUR = "latest"
-
-# Files that change a flavour's build without moving its pin
-REBUILD_PATHS = {
-    "latest": ("patches/wine-latest/", "nix/dxmt-cross-process.py"),
-    "crossover": ("nix/dxmt-cross-process.py",),
+PINS_BY_FLAVOUR = {
+    "latest": ("wine-latest", "wine-mono-latest"),
+    "crossover": ("crossover-source", "wine-mono-crossover"),
 }
+PACKAGES = {"latest": "wine", "crossover": "wine-crossover"}
+DEFAULT_FLAVOUR = "latest"
 DEFAULT_WINETESTS = "version mscoree"
 
 
@@ -69,22 +68,23 @@ class Plan:
 # --- pure core ---------------------------------------------------------------
 
 
-def versions(pins_json: str) -> dict[str, str]:
-    pins = json.loads(pins_json)
-    return {FLAVOURS[name]: pin["version"] for name, pin in pins.items() if name in FLAVOURS}
+def bumped(old: dict, new: dict) -> tuple[str, ...]:
+    def inputs(pin: dict) -> tuple:
+        return pin.get("version"), pin.get("src")
 
-
-def bumped(old: dict[str, str], new: dict[str, str]) -> tuple[str, ...]:
-    return tuple(flavour for flavour, version in new.items() if old.get(flavour) != version)
+    return tuple(
+        flavour
+        for flavour, pins in PINS_BY_FLAVOUR.items()
+        if any(inputs(old.get(pin, {})) != inputs(new.get(pin, {})) for pin in pins)
+    )
 
 
 def touched(paths: list[str]) -> tuple[str, ...]:
-    """Flavours whose build inputs (outside the pins) appear in `paths`."""
-    return tuple(
-        flavour
-        for flavour, prefixes in REBUILD_PATHS.items()
-        if any(path.startswith(prefixes) for path in paths)
-    )
+    if any(path in {"flake.nix", "flake.lock"} or path.startswith(("nix/", "nix-dylibbundler/")) for path in paths):
+        return tuple(PACKAGES)
+    if any(path.startswith("patches/wine-latest/") for path in paths):
+        return ("latest",)
+    return ()
 
 
 def merge(*groups: tuple[str, ...]) -> tuple[str, ...]:
@@ -118,13 +118,13 @@ def git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], check=False, capture_output=True, text=True)
 
 
-def pins_at(base: str, current: dict[str, str]) -> dict[str, str]:
+def pins_at(base: str, current: dict) -> dict:
     if not base.strip("0"):
         return current  # no base (manual run, new branch): nothing counts as bumped
     if git("cat-file", "-e", f"{base}^{{commit}}").returncode != 0:
         raise SystemExit(f"Base commit {base} is not in this checkout (fetch more history)")
     shown = git("show", f"{base}:{PINS}")
-    return versions(shown.stdout) if shown.returncode == 0 else {}
+    return json.loads(shown.stdout) if shown.returncode == 0 else {}
 
 
 def changed_paths(base: str) -> list[str]:
@@ -137,37 +137,58 @@ def changed_paths(base: str) -> list[str]:
 
 
 def configure(flavour: str) -> None:
-    run("just", "clone", flavour)
-    run("just", "configure")
+    run("nix", "build", "--no-link", "-L", f".#{PACKAGES[flavour]}.configure")
 
 
 def build(flavour: str) -> str:
-    run("just", "clone", flavour)
-    tag = (SOURCE / "WINE_FLAVOUR").read_text().strip()
-    prefix = (OUT / tag).absolute()
-    run("just", f"out={prefix}", "all")
-    run("ditto", "-c", "-k", "--keepParent", prefix, OUT / f"{tag}.zip")
-    smoke_test(prefix, tag)
+    package = PACKAGES[flavour]
+    tag = subprocess.check_output(["nix", "eval", "--raw", f".#{package}.releaseTag"], text=True).strip()
+    archive = build_path(f"{package}-archive")
+    OUT.mkdir(exist_ok=True)
+    shutil.copyfile(archive, OUT / f"{tag}.zip")
+    smoke_test(archive, tag)
     return tag
 
 
-def smoke_test(prefix: Path, tag: str) -> None:
+def build_path(attribute: str) -> Path:
+    cmd = ["nix", "build", "--no-link", "--print-out-paths", "-L", f".#{attribute}"]
+    print("+", *cmd, flush=True)
+    return Path(subprocess.check_output(cmd, text=True).strip())
+
+
+def winetest(wine: Path, arch: str, args: list[str], env: dict[str, str] | None = None) -> int:
+    executable = "winetest.exe" if arch == "32" else "winetest64.exe"
+    url = f"https://gitlab.winehq.org/wine/wine/-/jobs/artifacts/master/raw/{executable}?job=build-daily-winetest"
+    with tempfile.TemporaryDirectory(prefix="winetest-") as temp:
+        download = Path(temp) / executable
+        run("curl", "-fsSL", "--retry", "3", "-o", download, url)
+        cmd = [wine, download, *args]
+        print("+", *cmd, flush=True)
+        return subprocess.run(cmd, env=env, check=False).returncode
+
+
+def smoke_test(archive: Path, tag: str) -> None:
     """Run a few WineTest tests against the fresh build, in a throwaway prefix."""
     tests = os.environ.get("CI_WINETESTS", DEFAULT_WINETESTS).split()
     if not tests:
         return
-    env = {**os.environ, "WINEPREFIX": str((OUT / f"{tag}-winetest-prefix").absolute())}
-    for arch in ("32", "64"):
-        report = OUT / f"{tag}-winetest{arch}.report"
-        cmd = ["just", f"out={prefix}", f"winetest{arch}", "-c", "-t", "ci", "-o", str(report.absolute()), *tests]
-        print("+", *cmd, flush=True)
-        # winetest exits non-zero when any test fails; only a missing report means Wine broke
-        subprocess.run(cmd, env=env, check=False)
-        if not report.is_file():
-            raise subprocess.CalledProcessError(1, cmd, f"winetest{arch} produced no report")
-        summary = [line for line in report.read_text(errors="replace").splitlines() if "tests executed" in line]
-        print(f"[ci] winetest{arch}:", *summary, sep="\n  ", flush=True)
-    subprocess.run([prefix / "usr/local/bin/wineserver", "-k"], env=env, check=False)
+    with tempfile.TemporaryDirectory(prefix="wine-prefix-") as temp:
+        run("unzip", "-q", archive, "-d", temp)
+        bin_dir = Path(temp) / tag / "usr/local/bin"
+        env = {**os.environ, "WINEPREFIX": str(Path(temp) / "prefix")}
+        try:
+            for arch in ("32", "64"):
+                report = (OUT / f"{tag}-winetest{arch}.report").absolute()
+                report.unlink(missing_ok=True)
+                args = ["-c", "-t", "ci", "-o", str(report), *tests]
+                status = winetest(bin_dir / "wine", arch, args, env)
+                # Test failures are allowed. Wine must produce a fresh report.
+                if not report.is_file():
+                    raise subprocess.CalledProcessError(status or 1, f"winetest{arch}", f"Missing report: {report}")
+                summary = [line for line in report.read_text(errors="replace").splitlines() if "tests executed" in line]
+                print(f"[ci] winetest{arch}:", *summary, sep="\n  ", flush=True)
+        finally:
+            subprocess.run([bin_dir / "wineserver", "-k"], env=env, check=False)
 
 
 def attempt[T](step: Callable[[str], T], flavour: str) -> T | Literal[False]:
@@ -195,7 +216,7 @@ def main() -> None:
     event = env("CI_EVENT", "push")
 
     base = env("CI_BASE", "")
-    current = versions(PINS.read_text())
+    current = json.loads(PINS.read_text())
     bumps = merge(bumped(pins_at(base, current), current), touched(changed_paths(base)))
     plan = decide(
         event,
@@ -218,4 +239,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["winetest"]:
+        if len(sys.argv) < 4 or sys.argv[3] not in {"32", "64"}:
+            raise SystemExit("Usage: python3 scripts/ci.py winetest <path-to-wine> <32|64> [WineTest arguments]")
+        raise SystemExit(winetest(Path(sys.argv[2]).absolute(), sys.argv[3], sys.argv[4:]))
     main()

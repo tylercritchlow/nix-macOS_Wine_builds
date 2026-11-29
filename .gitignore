@@ -1,6 +1,6 @@
 sources/
-.ccache/
 output/
 debug_suite/
 .pre-commit-config.yaml
-.winetest/
+result
+result-*

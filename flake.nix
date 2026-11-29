@@ -27,10 +27,7 @@
       self,
     }:
     let
-      # We added linux architectures so GitHub's ubuntu-latest runners
-      # can evaluate the flake and run the 'just update-source' cronjob.
-      # Builds run on aarch64-darwin and target x86_64-darwin (targetPkgs),
-      # so x86_64-darwin is deliberately not a host system here.
+      # Linux runners maintain the source pins; Wine builds on Apple Silicon.
       systems = [
         "aarch64-darwin"
         "x86_64-linux"
@@ -72,51 +69,66 @@
         }
       );
 
-      # Pinned source trees: `nix build .#source-crossover` / `.#source-latest`
       packages = forAllSystems (
-        system: import ./nix/sources.nix { pkgs = import nixpkgs { inherit system; }; }
+        system:
+        let
+          buildPkgs = import nixpkgs { inherit system; };
+          targetPkgs = import nixpkgs-darwin { system = "x86_64-darwin"; };
+          sources = import ./nix/sources.nix { pkgs = buildPkgs; };
+          wine = import ./nix/wine.nix {
+            inherit buildPkgs targetPkgs mac-bundler;
+            pname = "wine";
+            source = sources.source-latest;
+            mono = sources.mono-latest;
+          };
+          wine-crossover = import ./nix/wine.nix {
+            inherit buildPkgs targetPkgs mac-bundler;
+            pname = "wine-crossover";
+            source = sources.source-crossover;
+            mono = sources.mono-crossover;
+          };
+          archive =
+            package:
+            let
+              inherit (package) releaseTag;
+            in
+            buildPkgs.runCommand "${releaseTag}.zip" { nativeBuildInputs = [ buildPkgs.zip ]; } ''
+              export TZ=UTC LC_ALL=C
+              mkdir -p ${releaseTag}/usr
+              cp -R ${package} ${releaseTag}/usr/local
+              find ${releaseTag} -exec touch -h -t 198001010000 {} +
+              find ${releaseTag} -print | sort | zip -q -X -y "$out" -@
+            '';
+        in
+        sources
+        // buildPkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          inherit wine wine-crossover;
+          default = wine;
+          wine-archive = archive wine;
+          wine-crossover-archive = archive wine-crossover;
+        }
       );
 
       devShells = forAllSystems (
         system:
         let
           buildPkgs = import nixpkgs { inherit system; };
-          targetPkgs = import nixpkgs-darwin { system = "x86_64-darwin"; };
-          inherit (buildPkgs) lib;
-          isDarwin = buildPkgs.stdenv.isDarwin;
-
-          # Only forced on macOS, avoiding cross-OS evaluation errors
-          toolchain = import ./nix/toolchain.nix { inherit buildPkgs targetPkgs mac-bundler; };
         in
         {
-          default = buildPkgs.mkShell {
-            name = "wow64-dev-env";
-
-            packages =
-              with buildPkgs;
-              [
-                bashInteractive
-                just
-                nvfetcher
-                git
-                python3
-              ]
-              ++ lib.optionals isDarwin toolchain.packages;
-
-            env = lib.optionalAttrs isDarwin toolchain.env;
-
-            shellHook = ''
-              ${self.checks.${system}.pre-commit-check.shellHook}
-              echo "🍷 Loaded Wow64 build environment"
-              if [ "${lib.boolToString isDarwin}" = "false" ]; then
-                echo "Notice: You are on Linux. Only 'just update-source' and 'just clone' are available here."
-              else
-                echo "Standard Usage:"
-                echo "  just update-source"
-                echo "  just clone crossover"
-                echo "  just all"
-              fi
-            '';
+          default = buildPkgs.mkShellNoCC {
+            name = "wine-maintenance";
+            packages = with buildPkgs; [
+              coreutils
+              curl
+              git
+              nvfetcher
+              python3
+              unzip
+            ];
+          };
+          lint = buildPkgs.mkShellNoCC {
+            inherit (self.checks.${system}.pre-commit-check) shellHook;
+            packages = self.checks.${system}.pre-commit-check.enabledPackages;
           };
         }
       );

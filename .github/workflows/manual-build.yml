@@ -32,23 +32,15 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
 
-      - id: setup
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup
 
-      - name: just ci
+      - name: Build with Nix
         id: ci
         env:
           CI_EVENT: workflow_dispatch
           CI_FLAVOUR: ${{ inputs.flavour }}
           CI_RELEASE: ${{ inputs.release }}
-        run: nix develop --command just ci
-
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: .ccache
-          key: ${{ steps.setup.outputs.ccache-key }}
+        run: nix develop --command python3 scripts/ci.py
 
       - name: Release
         if: ${{ !cancelled() && steps.ci.outputs.to_release == 'true' }}

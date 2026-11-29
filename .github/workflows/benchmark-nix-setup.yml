@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Time `nix develop` for every Nix installer × store cache combination.
+# Time loading Wine's build environment for each Nix installer and cache combination.
 name: Benchmark Nix Setup
 
 on:
@@ -56,4 +56,4 @@ jobs:
           purge-primary-key: never
 
       - name: Time nix develop
-        run: time nix --extra-experimental-features "nix-command flakes" develop --command true
+        run: time nix --extra-experimental-features "nix-command flakes" develop .#wine --command true

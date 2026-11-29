@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Every push and PR configures; a pin bump pushed to main builds and releases.
+# Every push and PR configures. Build input changes on main build and release.
 # The decision lives in scripts/ci.py.
 name: CI
 
@@ -27,23 +27,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - id: setup
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup
+        with:
+          trusted: ${{ github.event_name != 'pull_request' }}
 
-      - name: just ci
+      - name: Build with Nix
         id: ci
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REF: ${{ github.ref }}
           CI_BASE: ${{ github.event.before || github.event.pull_request.base.sha }}
-        run: nix develop --command just ci
-
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: .ccache
-          key: ${{ steps.setup.outputs.ccache-key }}
+        run: nix develop --command python3 scripts/ci.py
 
       - name: Upload WineTest Reports
         if: ${{ !cancelled() && steps.ci.outputs.built == 'true' }}

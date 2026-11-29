@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 name: Setup build environment
-description: Nix, binary cache, ccache and a warm dev shell
+description: Nix and the build cache
 
 inputs:
   trusted:
@@ -12,11 +12,6 @@ inputs:
       so they can't be poisoned for release builds.
     default: "true"
 
-outputs:
-  ccache-key:
-    description: Key to save .ccache under with actions/cache/save
-    value: ${{ steps.ccache.outputs.cache-primary-key }}
-
 runs:
   using: composite
   steps:
@@ -24,16 +19,3 @@ runs:
 
     - if: inputs.trusted == 'true'
       uses: Mic92/hestia@v3
-
-    # Saved by the calling workflow (actions/cache/save, if: always()), so a failed
-    # build still keeps its ccache; the combined actions/cache only saves on success
-    - id: ccache
-      uses: actions/cache/restore@v6
-      with:
-        path: .ccache
-        key: ${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ runner.os }}-ccache-
-
-    - name: Preheat Nix Environment
-      shell: bash
-      run: nix develop --command true
