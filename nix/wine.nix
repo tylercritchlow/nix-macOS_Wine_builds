@@ -69,17 +69,18 @@ buildPkgs.stdenvNoCC.mkDerivation (finalAttrs: {
   # These tools run natively on Apple Silicon. Wine's generated Intel tools
   # and configure probes run under Rosetta, using Intel SDK and library paths.
   nativeBuildInputs = with buildPkgs; [
-    llvmPackages.clang-unwrapped
+    (lib.getBin llvmPackages.clang-unwrapped)
     flex
     m4
     bison
     pkg-config
     gnumake
     gettext
-    darwin.cctools
+    (lib.getBin darwin.cctools)
     gawk
+    # Clang needs the Mach-O linker before the ELF ld provided by LLVM binutils.
+    (lib.getBin ld64)
     llvmPackages.bintools-unwrapped
-    llvmPackages.lld
   ];
 
   env = {
